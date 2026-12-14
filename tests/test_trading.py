@@ -1,0 +1,491 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+"""Trading tools: body signing, flag encoding, unconditional registration."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+from typing import Any
+
+import httpx
+import pytest
+import respx
+
+from delta_exchange_mcp.client import DeltaClient
+from delta_exchange_mcp.config import INDIA_TESTNET_REST, Config
+from delta_exchange_mcp.errors import DeltaApiError
+from delta_exchange_mcp.server import build_server
+from delta_exchange_mcp.tools import trading
+from mcp.server.mcpserver import MCPServer
+
+
+def _client() -> DeltaClient:
+    cfg = Config(
+        env="india_testnet", base_url=INDIA_TESTNET_REST,
+        api_key="k1", api_secret="s1",
+    )
+    return DeltaClient(cfg)
+
+
+async def _call(client: DeltaClient, name: str, **kwargs: Any) -> Any:
+    mcp = MCPServer("test")
+    trading.register(mcp, client)
+    return await mcp.call_tool(name, kwargs)
+
+
+# --------------------------------------------------------------- body signing (critical)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_place_order_signs_exact_body_bytes():
+    route = respx.post(f"{INDIA_TESTNET_REST}/orders").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {"id": 7}})
+    )
+    client = _client()
+    await _call(
+        client, "place_order",
+        product_id=27, size=1, side="buy", order_type="limit_order", limit_price="10000",
+    )
+
+    req = route.calls[0].request
+    body = req.content.decode()
+    # Sent bytes must be compact JSON (no spaces) so the signature matches.
+    assert body == json.dumps(json.loads(body), separators=(",", ":"))
+    ts = req.headers["timestamp"]
+    expected = hmac.new(b"s1", f"POST{ts}/v2/orders{body}".encode(), hashlib.sha256).hexdigest()
+    assert req.headers["signature"] == expected
+    assert req.headers["api-key"] == "k1"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_post_only_bool_becomes_string_enum():
+    route = respx.post(f"{INDIA_TESTNET_REST}/orders").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {}})
+    )
+    client = _client()
+    await _call(
+        client, "place_order",
+        product_id=27, size=1, side="buy", order_type="market_order", post_only=True,
+    )
+    assert b'"post_only":"true"' in route.calls[0].request.content
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_auto_topup_bool_stays_json_bool():
+    route = respx.put(f"{INDIA_TESTNET_REST}/positions/auto_topup").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {}})
+    )
+    client = _client()
+    await _call(client, "configure_auto_topup", product_id=27, auto_topup=True)
+    assert b'"auto_topup":true' in route.calls[0].request.content
+
+
+# --------------------------------------------------------------- request shape
+
+
+@pytest.mark.asyncio
+async def test_place_order_requires_exactly_one_product_ref():
+    client = _client()
+    with pytest.raises(Exception, match="exactly one of product_id or product_symbol"):
+        await _call(client, "place_order", size=1, side="buy", order_type="market_order")
+    with pytest.raises(Exception, match="exactly one of product_id or product_symbol"):
+        await _call(
+            client, "place_order",
+            product_id=1, product_symbol="BTCUSD", size=1, side="buy", order_type="market_order",
+        )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_prices_are_sent_exactly_as_given():
+    """No tick preflight: an off-tick price reaches Delta unchanged, for Delta to place on the tick."""
+    route = respx.post(f"{INDIA_TESTNET_REST}/orders").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {}})
+    )
+    products = respx.get(f"{INDIA_TESTNET_REST}/products")
+    client = _client()
+    await _call(
+        client, "place_order",
+        product_symbol="BTCUSD", size=1, side="buy", order_type="limit_order",
+        limit_price="61000.37",
+    )
+    assert b'"limit_price":"61000.37"' in route.calls[0].request.content
+    assert products.call_count == 0  # no metadata round trip before the order
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_place_order_includes_bracket_params():
+    route = respx.post(f"{INDIA_TESTNET_REST}/orders").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {"id": 9}})
+    )
+    client = _client()
+    await _call(
+        client, "place_order",
+        product_id=84, size=1, side="buy", order_type="limit_order", limit_price="61000",
+        bracket_take_profit_price="66500", bracket_stop_loss_price="60000",
+    )
+    body = route.calls[0].request.content
+    assert b'"bracket_take_profit_price":"66500"' in body
+    assert b'"bracket_stop_loss_price":"60000"' in body
+
+
+# --------------------------------------------------------------- user_id auto-fetch
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_close_all_fetches_and_caches_user_id():
+    prefs = respx.get(f"{INDIA_TESTNET_REST}/users/trading_preferences").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {"user_id": 999}})
+    )
+    close = respx.post(f"{INDIA_TESTNET_REST}/positions/close_all").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {}})
+    )
+    client = _client()
+    mcp = MCPServer("test")
+    trading.register(mcp, client)
+    await mcp.call_tool("close_all_positions", {})
+    await mcp.call_tool("close_all_positions", {})
+
+    assert prefs.call_count == 1  # cached after first fetch
+    assert close.call_count == 2
+    assert b'"user_id":999' in close.calls[0].request.content
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_rotating_credentials_refetches_the_user_id():
+    """Credentials rotate without a restart now, so a per-process cache outlives its account.
+
+    A stale user_id signs cleanly under the new key and names the previous account's
+    positions, so close_all would report success having closed nothing the caller owns.
+    """
+    prefs = respx.get(f"{INDIA_TESTNET_REST}/users/trading_preferences").mock(
+        side_effect=[
+            httpx.Response(200, json={"success": True, "result": {"user_id": 111}}),
+            httpx.Response(200, json={"success": True, "result": {"user_id": 222}}),
+        ]
+    )
+    close = respx.post(f"{INDIA_TESTNET_REST}/positions/close_all").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {}})
+    )
+    client = _client()
+    mcp = MCPServer("test")
+    trading.register(mcp, client)
+    await mcp.call_tool("close_all_positions", {})
+
+    client.rebind(Config(
+        env="india_testnet", base_url=INDIA_TESTNET_REST,
+        api_key="k2", api_secret="s2",
+    ))
+    await mcp.call_tool("close_all_positions", {})
+
+    assert prefs.call_count == 2
+    assert b'"user_id":111' in close.calls[0].request.content
+    assert b'"user_id":222' in close.calls[1].request.content
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_the_same_key_string_on_two_sites_is_two_accounts():
+    """A key string is not an identity: testnet and prod issue them independently.
+
+    Keying the cache on the key alone would carry a testnet user_id into a prod close-all.
+    """
+    from delta_exchange_mcp.config import INDIA_PROD_REST
+
+    testnet_prefs = respx.get(f"{INDIA_TESTNET_REST}/users/trading_preferences").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {"user_id": 111}})
+    )
+    prod_prefs = respx.get(f"{INDIA_PROD_REST}/users/trading_preferences").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {"user_id": 222}})
+    )
+    testnet_close = respx.post(f"{INDIA_TESTNET_REST}/positions/close_all").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {}})
+    )
+    prod_close = respx.post(f"{INDIA_PROD_REST}/positions/close_all").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {}})
+    )
+    client = _client()
+    mcp = MCPServer("test")
+    trading.register(mcp, client)
+    await mcp.call_tool("close_all_positions", {})
+
+    client.rebind(Config(
+        env="india_prod", base_url=INDIA_PROD_REST,
+        api_key="k1", api_secret="s1",
+    ))
+    await mcp.call_tool("close_all_positions", {})
+
+    assert testnet_prefs.call_count == 1
+    assert prod_prefs.call_count == 1
+    assert b'"user_id":111' in testnet_close.calls[0].request.content
+    assert b'"user_id":222' in prod_close.calls[0].request.content
+
+
+# --------------------------------------------- request shape, not a guardrail
+
+
+@pytest.mark.asyncio
+async def test_cancel_order_requires_exactly_one_identifier():
+    """Neither leaves a product-wide DELETE; both is ambiguous. Unsendable either way."""
+    client = _client()
+    for kwargs in ({}, {"id": 5, "client_order_id": "abc"}):
+        with pytest.raises(Exception, match="exactly one of id or client_order_id"):
+            await _call(client, "cancel_order", product_id=27, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_bracket_order_requires_at_least_one_leg():
+    """A bracket with no legs is a request with nothing to do; its contract says so."""
+    client = _client()
+    with pytest.raises(Exception, match="at least one of stop_loss_order or take_profit_order"):
+        await _call(client, "place_bracket_order", product_id=27)
+
+
+# --------------------------------------------------------------- account-wide by default
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_cancel_all_cancels_every_order_kind():
+    route = respx.delete(f"{INDIA_TESTNET_REST}/orders/all").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {}})
+    )
+    client = _client()
+    await _call(client, "cancel_all_orders", product_id=84)
+    body = route.calls[0].request.content
+    assert b'"cancel_limit_orders":"true"' in body
+    assert b'"cancel_stop_orders":"true"' in body
+    assert b'"cancel_reduce_only_orders":"true"' in body
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_close_all_positions_takes_no_scope_and_closes_everything():
+    """A bare call closes the whole account: both margin scopes, no opt-in (DEA-881)."""
+    respx.get(f"{INDIA_TESTNET_REST}/users/trading_preferences").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {"user_id": 5}})
+    )
+    route = respx.post(f"{INDIA_TESTNET_REST}/positions/close_all").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": {}})
+    )
+    client = _client()
+    await _call(client, "close_all_positions")
+    body = route.calls[0].request.content
+    assert b'"close_all_portfolio":true' in body
+    assert b'"close_all_isolated":true' in body
+
+
+# --------------------------------------------------------------- batches pass through
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_batch_is_not_capped_and_response_is_returned_as_is():
+    sent = [{"size": 1, "side": "buy", "order_type": "limit_order", "limit_price": "1"}] * 80
+    route = respx.post(f"{INDIA_TESTNET_REST}/orders/batch").mock(
+        return_value=httpx.Response(200, json={"success": True, "result": [{"id": 1}]})
+    )
+    client = _client()
+    result = await _call(client, "place_batch_orders", orders=sent, product_id=84)
+    assert len(json.loads(route.calls[0].request.content)["orders"]) == 80
+    structured = result.structured_content
+    payload = structured.get("result", structured)
+    # No partial_failure annotation: 1 of 80 came back and the response is passed through.
+    assert "partial_failure" not in json.dumps(payload)
+
+
+# --------------------------------------------------------------- registration
+
+
+def test_trading_tools_register_with_credentials_and_no_env_var(monkeypatch):
+    """DEA-881: a key is the whole gate — no DELTA_MCP_MODE, no restart."""
+    monkeypatch.delenv("DELTA_MCP_MODE", raising=False)
+    cfg = Config(
+        env="india_testnet", base_url=INDIA_TESTNET_REST, api_key="k", api_secret="s"
+    )
+    mcp = build_server(cfg)
+    names = {t.name for t in mcp._tool_manager.list_tools()}
+    assert trading.TOOL_NAMES <= names
+
+
+def test_trading_tools_absent_without_credentials():
+    cfg = Config(env="india_testnet", base_url=INDIA_TESTNET_REST)
+    mcp = build_server(cfg)
+    names = {t.name for t in mcp._tool_manager.list_tools()}
+    assert not (trading.TOOL_NAMES & names)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_trading_permission_error_does_not_name_the_validation_endpoint() -> None:
+    respx.delete(f"{INDIA_TESTNET_REST}/orders").mock(
+        return_value=httpx.Response(
+            403,
+            json={"success": False, "error": {"code": "UnauthorizedApiAccess"}},
+        )
+    )
+
+    with pytest.raises(Exception) as exc:
+        await _call(_client(), "cancel_order", product_id=27, id=81)
+
+    message = str(exc.value)
+    assert "lacks permission for this endpoint" in message
+    assert "trading preferences" not in message
+
+
+# ------------------------------------------------------- transport-failure safety
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_mutation_is_never_resent_after_a_transport_failure():
+    """POST accepted, response lost, automatic re-POST — the duplicate-order path.
+
+    The status-code retry paths were always GET-only; the transport-error path was
+    not, and would resend a mutation whose outcome is unknown.
+    """
+    route = respx.post(f"{INDIA_TESTNET_REST}/orders").mock(
+        side_effect=[
+            httpx.ReadTimeout("response never arrived"),
+            httpx.Response(200, json={"success": True, "result": {"id": 7}}),
+        ]
+    )
+    with pytest.raises(DeltaApiError) as err:
+        await _client().post("/orders", {"product_id": 27, "size": 1}, auth=True)
+    assert route.call_count == 1
+    assert err.value.code == "execution_outcome_unknown"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_mutation_connect_failure_says_nothing_was_sent():
+    """A connect failure provably sent nothing, so its error says a retry is safe."""
+    route = respx.post(f"{INDIA_TESTNET_REST}/orders").mock(
+        side_effect=httpx.ConnectError("no route to host")
+    )
+    with pytest.raises(DeltaApiError) as err:
+        await _client().post("/orders", {"product_id": 27, "size": 1}, auth=True)
+    assert route.call_count == 1
+    assert err.value.code == "upstream_unreachable"
+    assert "retry is safe" in str(err.value)
+    assert "no route to host" not in str(err.value)
+    assert isinstance(err.value.__cause__, httpx.ConnectError)
+
+
+@pytest.mark.asyncio
+async def test_serializer_error_keeps_credentials_out_of_the_tool_error() -> None:
+    marker = "private-api-key-marker"
+
+    connection_closed = asyncio.Event()
+
+    async def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read()
+        writer.close()
+        await writer.wait_closed()
+        connection_closed.set()
+
+    server = await asyncio.start_server(accept, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    cfg = Config(
+        env="india_testnet",
+        base_url=f"http://127.0.0.1:{port}/v2",
+        api_key=f"{marker}\n",
+        api_secret="s1",
+    )
+    client = DeltaClient(cfg)
+
+    try:
+        async with server:
+            with pytest.raises(Exception, match="execution_outcome_unknown") as caught:
+                await _call(
+                    client,
+                    "place_order",
+                    product_id=27,
+                    size=1,
+                    side="buy",
+                    order_type="market_order",
+                )
+            await asyncio.wait_for(connection_closed.wait(), timeout=1)
+    finally:
+        await client.aclose()
+
+    error = str(caught.value)
+    assert marker not in error
+    assert "get_open_orders" in error
+    assert "get_order_history" in error
+
+    causes: list[BaseException] = []
+    cause: BaseException | None = caught.value
+    while cause is not None:
+        causes.append(cause)
+        cause = cause.__cause__
+    assert any(isinstance(item, httpx.LocalProtocolError) for item in causes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "path", "arguments", "expected"),
+    [
+        (
+            "place_order",
+            "/orders",
+            {"product_id": 27, "size": 1, "side": "buy", "order_type": "market_order"},
+            ("get_open_orders", "get_order_history"),
+        ),
+        (
+            "adjust_position_margin",
+            "/positions/change_margin",
+            {"product_id": 27, "delta_margin": "5"},
+            ("get_margined_positions",),
+        ),
+        (
+            "set_product_leverage",
+            "/products/27/orders/leverage",
+            {"product_id": 27, "leverage": "10"},
+            ("get_product_leverage",),
+        ),
+        (
+            "close_all_positions",
+            "/positions/close_all",
+            {},
+            ("get_margined_positions",),
+        ),
+    ],
+)
+@respx.mock
+async def test_unknown_outcome_names_the_correct_state_checks(
+    tool: str,
+    path: str,
+    arguments: dict[str, Any],
+    expected: tuple[str, ...],
+) -> None:
+    if tool == "close_all_positions":
+        respx.get(f"{INDIA_TESTNET_REST}/users/trading_preferences").mock(
+            return_value=httpx.Response(
+                200,
+                json={"success": True, "result": {"user_id": 99}},
+            )
+        )
+    respx.request("POST", f"{INDIA_TESTNET_REST}{path}").mock(
+        side_effect=httpx.ReadTimeout("private transport detail")
+    )
+
+    with pytest.raises(Exception, match="execution_outcome_unknown") as caught:
+        await _call(_client(), tool, **arguments)
+
+    message = str(caught.value)
+    assert all(name in message for name in expected)
+    all_checks = {
+        "get_open_orders",
+        "get_order_history",
+        "get_product_leverage",
+        "get_margined_positions",
+    }
+    assert all(name not in message for name in all_checks.difference(expected))
+    assert "private transport detail" not in message
